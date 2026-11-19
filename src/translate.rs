@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -161,8 +161,38 @@ pub fn blocking(track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Result<Lyrics, 
 }
 
 pub(crate) fn cached(track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Option<Lyrics> {
-    let path = cache_path(track_id, lyrics, lang)?;
-    fs::read(&path).ok().and_then(|bytes| lyr::decode(&bytes))
+    cached_in(&translations_dir(), track_id, lyrics, lang)
+}
+
+fn cached_in(dir: &Path, track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Option<Lyrics> {
+    let lines = lines_of(lyrics)?;
+    let suffix = cache_suffix(lang, fingerprint(lines));
+    let exact = dir.join(format!("{}{}", sanitize(track_id), suffix));
+    if let Some(hit) = fs::read(&exact).ok().and_then(|bytes| lyr::decode(&bytes)) {
+        return Some(hit);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(&suffix) {
+            continue;
+        }
+        let Some(hit) = fs::read(&path).ok().and_then(|bytes| lyr::decode(&bytes)) else {
+            continue;
+        };
+        let Some(hit_lines) = lines_of(&hit) else {
+            continue;
+        };
+        if hit_lines.len() == lines.len()
+            && let Some(adapted) = with_lines(lyrics, hit_lines.to_vec())
+        {
+            return Some(adapted);
+        }
+    }
+    None
 }
 
 pub(crate) fn spawn(lang: Lang, state: Arc<Mutex<State>>) -> Sender<Job> {
@@ -405,27 +435,38 @@ fn chunks(phrases: &[String]) -> Vec<&[String]> {
     out
 }
 
-fn cache_path(track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Option<PathBuf> {
+fn translations_dir() -> PathBuf {
+    cache_dir().join("translations")
+}
+
+fn cache_suffix(lang: &Lang, hash: u64) -> String {
+    format!(".{}.{hash:016x}.lyr", lang.code)
+}
+
+fn cache_path(dir: &Path, track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Option<PathBuf> {
     let lines = lines_of(lyrics)?;
-    let name = format!(
-        "{}.{}.{hash:016x}.lyr",
-        sanitize(track_id),
-        lang.code,
-        hash = fingerprint(lines),
-    );
-    Some(cache_dir().join("translations").join(name))
+    let suffix = cache_suffix(lang, fingerprint(lines));
+    Some(dir.join(format!("{}{}", sanitize(track_id), suffix)))
 }
 
 fn store(track_id: &str, original: &Lyrics, lang: &Lang, translated: &Lyrics) {
-    let Some(path) = cache_path(track_id, original, lang) else {
+    store_in(&translations_dir(), track_id, original, lang, translated);
+}
+
+fn store_in(
+    dir: &Path,
+    track_id: &str,
+    original: &Lyrics,
+    lang: &Lang,
+    translated: &Lyrics,
+) {
+    let Some(path) = cache_path(dir, track_id, original, lang) else {
         return;
     };
     let Some(bytes) = lyr::encode(translated) else {
         return;
     };
-    if let Some(dir) = path.parent()
-        && fs::create_dir_all(dir).is_err()
-    {
+    if fs::create_dir_all(dir).is_err() {
         return;
     }
     let tmp = path.with_extension("lyr.tmp");
@@ -549,5 +590,52 @@ mod tests {
         assert_eq!(next_delay(RETRY_MIN), Duration::from_secs(10));
         assert_eq!(next_delay(Duration::from_secs(10)), RETRY_MAX);
         assert_eq!(next_delay(RETRY_MAX), RETRY_MAX);
+    }
+
+    #[test]
+    fn cached_falls_back_by_lang_and_lyrics_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrics-translate-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let lang = parse_lang("es-latam").unwrap();
+        let other_lang = parse_lang("fr").unwrap();
+
+        let original_a = Lyrics::Synced {
+            times: vec![1000, 2000],
+            lines: vec!["hello".into(), "world".into()],
+        };
+        let translated_a = Lyrics::Synced {
+            times: vec![1000, 2000],
+            lines: vec!["hola".into(), "mundo".into()],
+        };
+        store_in(&dir, "00Mb3DuaIH1kjrwOku9CGU", &original_a, &lang, &translated_a);
+
+        // Same track_id: exact hit.
+        assert!(matches!(
+            cached_in(&dir, "00Mb3DuaIH1kjrwOku9CGU", &original_a, &lang),
+            Some(Lyrics::Synced { ref lines, .. }) if lines == &["hola", "mundo"]
+        ));
+
+        // Different track_id (e.g. MPRIS with different duration_ms) and slightly different times:
+        // fallback hits and preserves the new timestamps.
+        let original_b = Lyrics::Synced {
+            times: vec![1500, 2500],
+            lines: vec!["hello".into(), "world".into()],
+        };
+        let hit = cached_in(&dir, "mpris:Artist|Title|167066", &original_b, &lang).unwrap();
+        let Lyrics::Synced { times, lines } = hit else {
+            panic!("esperaba letra sincronizada");
+        };
+        assert_eq!(times, [1500, 2500]);
+        assert_eq!(lines, ["hola", "mundo"]);
+
+        // Different language or different lyrics do not match.
+        assert!(cached_in(&dir, "mpris:Artist|Title|167066", &original_b, &other_lang).is_none());
+        let different = Lyrics::Plain(vec!["other".into()]);
+        assert!(cached_in(&dir, "00Mb3DuaIH1kjrwOku9CGU", &different, &lang).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

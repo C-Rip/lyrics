@@ -176,3 +176,7 @@ Cada módulo es un hilo o una pieza del dibujo, y `main` solo los junta en el bu
 | `render` | Diferencias de celdas y salida ANSI |
 | `scene` | Letra, tema de color y barras de celda |
 | `kitty` | Prueba del protocolo gráfico y barras en píxeles detrás del texto |
+
+## Fixes
+
+- **Caché de traducciones**: si no se encuentra la traducción exacta por `track_id` (por ejemplo, al cambiar entre `--api`, YouTube o reproductores MPRIS con distinta duración en milisegundos), ahora se reutiliza cualquier traducción guardada que coincida en idioma y hash de las líneas originales, conservando los tiempos de la letra actual.
