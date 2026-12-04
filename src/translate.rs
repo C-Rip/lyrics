@@ -19,8 +19,10 @@ use crate::lyrics::Lyrics;
 use crate::player::State;
 use crate::spotify::{self, cache_dir};
 
+const LOCAL_URL: &str = "http://127.0.0.1:8888/v2/translate";
 const FREE_URL: &str = "https://api-free.deepl.com/v2/translate";
 const PRO_URL: &str = "https://api.deepl.com/v2/translate";
+const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_COUNT: usize = 50;
 const BATCH_BYTES: usize = 100 * 1024;
 const RETRY_MIN: Duration = Duration::from_secs(5);
@@ -91,6 +93,7 @@ struct Item {
 }
 
 /// Clave de `DEEPL_API_KEY` o, si no está, del archivo de estado.
+/// Con la API local (`trans-api`), la clave es opcional.
 pub fn api_key() -> Result<String, String> {
     if let Ok(key) = std::env::var("DEEPL_API_KEY") {
         let key = key.trim();
@@ -98,13 +101,16 @@ pub fn api_key() -> Result<String, String> {
             return Ok(key.to_string());
         }
     }
-    let path = key_path();
-    let key = fs::read_to_string(&path).map_err(|_| missing_key())?;
-    let key = key.trim();
-    if key.is_empty() {
+    if let Ok(key) = fs::read_to_string(key_path()) {
+        let key = key.trim();
+        if !key.is_empty() {
+            return Ok(key.to_string());
+        }
+    }
+    if use_deepl() {
         return Err(missing_key());
     }
-    Ok(key.to_string())
+    Ok(String::new())
 }
 
 pub fn save_key(key: &str) -> Result<(), String> {
@@ -141,12 +147,33 @@ fn missing_key() -> String {
     "Sin clave de DeepL. Ejecuta: lyrics deepl <clave>".into()
 }
 
-fn endpoint(key: &str) -> &'static str {
-    if key.ends_with(":fx") {
-        FREE_URL
-    } else {
-        PRO_URL
+fn use_deepl() -> bool {
+    std::env::var("TRANSLATE_API_URL")
+        .map(|v| v.trim().eq_ignore_ascii_case("deepl"))
+        .unwrap_or(false)
+}
+
+fn endpoint(key: &str) -> String {
+    if let Ok(url) = std::env::var("TRANSLATE_API_URL") {
+        let url = url.trim();
+        if url.eq_ignore_ascii_case("deepl") {
+            return if key.ends_with(":fx") {
+                FREE_URL.to_string()
+            } else {
+                PRO_URL.to_string()
+            };
+        }
+        if !url.is_empty() {
+            return url.to_string();
+        }
     }
+    LOCAL_URL.to_string()
+}
+
+fn translate_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(TRANSLATE_TIMEOUT)
+        .build()
 }
 
 /// Traduce antes de abrir la pantalla. La usa `--demo`.
@@ -155,7 +182,7 @@ pub fn blocking(track_id: &str, lyrics: &Lyrics, lang: &Lang) -> Result<Lyrics, 
         return Ok(hit);
     }
     let key = api_key()?;
-    let done = translate(&spotify::http_agent(), &key, lang, lyrics).map_err(Failure::message)?;
+    let done = translate(&translate_agent(), &key, lang, lyrics).map_err(Failure::message)?;
     store(track_id, lyrics, lang, &done);
     Ok(done)
 }
@@ -208,7 +235,7 @@ fn worker(lang: Lang, state: Arc<Mutex<State>>, rx: Receiver<Job>) {
     let Ok(key) = api_key() else {
         return;
     };
-    let agent = spotify::http_agent();
+    let agent = translate_agent();
     while let Ok(job) = rx.recv() {
         let mut job = latest(&rx, job);
         let mut delay = RETRY_MIN;
@@ -320,9 +347,12 @@ fn post(
     lang: &Lang,
     batch: &[String],
 ) -> Result<Vec<Item>, Failure> {
-    let response = agent
-        .post(endpoint(key))
-        .set("Authorization", &format!("DeepL-Auth-Key {key}"))
+    let url = endpoint(key);
+    let mut req = agent.post(&url);
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("DeepL-Auth-Key {key}"));
+    }
+    let response = req
         .send_json(Payload {
             text: batch,
             target_lang: lang.code,
@@ -331,24 +361,24 @@ fn post(
         .map_err(classify)?;
     let reply: Reply = response
         .into_json()
-        .map_err(|_| Failure::Fatal("DeepL: respuesta inválida".into()))?;
+        .map_err(|_| Failure::Fatal("Traductor: respuesta inválida".into()))?;
     Ok(reply.translations)
 }
 
 fn classify(err: ureq::Error) -> Failure {
     match err {
-        ureq::Error::Status(403, _) => Failure::Fatal("DeepL rechazó la clave".into()),
-        ureq::Error::Status(456, _) => Failure::Fatal("Cuota de DeepL agotada".into()),
+        ureq::Error::Status(403, _) => Failure::Fatal("Traductor rechazó la clave".into()),
+        ureq::Error::Status(456, _) => Failure::Fatal("Cuota de traducción agotada".into()),
         ureq::Error::Status(code, _) if code == 429 || (500..600).contains(&code) => {
-            Failure::Transient(format!("DeepL: {code}"))
+            Failure::Transient(format!("Traductor: {code}"))
         }
-        ureq::Error::Status(code, _) => Failure::Fatal(format!("DeepL: {code}")),
+        ureq::Error::Status(code, _) => Failure::Fatal(format!("Traductor: {code}")),
         ureq::Error::Transport(transport) => {
             let detail = transport
                 .message()
                 .map(str::to_string)
                 .unwrap_or_else(|| transport.kind().to_string());
-            Failure::Transient(format!("DeepL: {detail}"))
+            Failure::Transient(format!("Traductor: {detail}"))
         }
     }
 }
